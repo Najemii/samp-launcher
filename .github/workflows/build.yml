@@ -1,33 +1,57 @@
-name: Build APK
+name: Build SpeedLife APK
+
 on:
   workflow_dispatch:
+
+permissions:
+  contents: write
+
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: DDF
+      ZIP: SpeedLife_lancher_source.zip
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Unzip project
-        run: |
-          mkdir app
-          unzip -q ./*.zip -d app
-          P=$(find app -maxdepth 2 -name package.json -not -path '*/node_modules/*' | head -1)
-          echo "APP_DIR=$(dirname "$P")" >> $GITHUB_ENV
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 16
-      - uses: actions/setup-java@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 11
-      - name: Install JS dependencies
-        working-directory: ${{ env.APP_DIR }}
-        run: yarn install --ignore-engines
-      - name: Build release APK
-        working-directory: ${{ env.APP_DIR }}/android
+          java-version: '17'
+
+      - name: Download source from release
         run: |
-          chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace
-      - uses: actions/upload-artifact@v4
-        with:
-          name: launcher-apk-release
-          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/release/*.apk
+          gh release download "$TAG" -p "$ZIP"
+          unzip -q "$ZIP" -d src
+          test -f src/apktool/apktool.yml
+
+      - name: Download Apktool
+        run: |
+          curl -L --fail --retry 3 -o apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+
+      - name: Get or create test key
+        run: |
+          if ! gh release download "$TAG" -p test.jks; then
+            keytool -genkeypair -keystore test.jks -alias test \
+              -storepass android -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Test"
+            gh release upload "$TAG" test.jks
+          fi
+
+      - name: Build, align and sign
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          java -jar apktool.jar b src/apktool -o unsigned.apk
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks test.jks --ks-key-alias test \
+            --ks-pass pass:android --key-pass pass:android \
+            --out SpeedLife.apk aligned.apk
+          "$BT/apksigner" verify SpeedLife.apk
+
+      - name: Upload APK to release
+        run: gh release upload "$TAG" SpeedLife.apk --clobber
