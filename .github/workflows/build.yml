@@ -1,3 +1,4 @@
+
 name: Build SpeedLife APK
 
 on:
@@ -9,11 +10,12 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: DDF
-      ZIP: SpeedLife_lancher_source.zip
+      ZIP: SpeedLife_chat_ui.zip
 
     steps:
       - name: Set up Java 17
@@ -22,36 +24,92 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Download source from release
+      - name: Install Android Build Tools
         run: |
-          gh release download "$TAG" -p "$ZIP"
-          unzip -q "$ZIP" -d src
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null | head -n 1)"
+
+          test -n "$SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Download source from Release
+        run: |
+          gh release download "$TAG" \
+            --repo "$GH_REPO" \
+            --pattern "$ZIP" \
+            --dir source
+
+          unzip -q "source/$ZIP" -d src
+
           test -f src/apktool/apktool.yml
+          test -f src/apktool/AndroidManifest.xml
 
       - name: Download Apktool
         run: |
-          curl -L --fail --retry 3 -o apktool.jar \
+          curl -L --fail --retry 3 \
+            -o apktool.jar \
             https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
 
-      - name: Get or create test key
+      - name: Get or create signing key
         run: |
-          if ! gh release download "$TAG" -p test.jks; then
-            keytool -genkeypair -keystore test.jks -alias test \
-              -storepass android -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Test"
-            gh release upload "$TAG" test.jks
+          if gh release download "$TAG" \
+            --repo "$GH_REPO" \
+            --pattern speedlife-test.jks \
+            --dir .; then
+            echo "Existing signing key found"
+          else
+            keytool -genkeypair \
+              -keystore speedlife-test.jks \
+              -alias speedlife \
+              -storepass android \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=SpeedLife"
+
+            gh release upload "$TAG" \
+              speedlife-test.jks \
+              --repo "$GH_REPO"
           fi
 
-      - name: Build, align and sign
+      - name: Build APK
         run: |
-          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
-          java -jar apktool.jar b src/apktool -o unsigned.apk
-          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
-          "$BT/apksigner" sign --ks test.jks --ks-key-alias test \
-            --ks-pass pass:android --key-pass pass:android \
-            --out SpeedLife.apk aligned.apk
-          "$BT/apksigner" verify SpeedLife.apk
+          java -jar apktool.jar b \
+            src/apktool \
+            -o SpeedLife-unsigned.apk
 
-      - name: Upload APK to release
-        run: gh release upload "$TAG" SpeedLife.apk --clobber
+          test -s SpeedLife-unsigned.apk
+
+      - name: Align and sign APK
+        run: |
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+
+          "$BT/zipalign" -p -f 4 \
+            SpeedLife-unsigned.apk \
+            SpeedLife-aligned.apk
+
+          "$BT/apksigner" sign \
+            --ks speedlife-test.jks \
+            --ks-key-alias speedlife \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out SpeedLife.apk \
+            SpeedLife-aligned.apk
+
+          "$BT/apksigner" verify --verbose SpeedLife.apk
+
+          test -s SpeedLife.apk
+
+      - name: Upload APK to Release
+        run: |
+          gh release upload "$TAG" \
+            SpeedLife.apk \
+            --repo "$GH_REPO" \
+            --clobber
