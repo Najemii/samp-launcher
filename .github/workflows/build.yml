@@ -1,248 +1,360 @@
-
-name: Decompile libsamp.so
+name: Build SpeedLife APK
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  decompile:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: DDF
+      ZIP: SpeedLife_lancher_source.zip
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Java 25
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: '17'
 
-      - name: Install analysis tools
+      - name: Download source from release
         run: |
-          sudo apt-get update
-          sudo apt-get install -y binutils file unzip jq
+          gh release download "$TAG" -p "$ZIP"
+          unzip -q "$ZIP" -d src
+          test -f src/apktool/apktool.yml
 
-      - name: Find libsamp.so
+      - name: Apply TAB patch
         run: |
-          mkdir -p output
-          find . -type f -name "libsamp.so" -print
-          test -f libsamp.so || {
-            echo "libsamp.so not found in repository root"
-            exit 1
-          }
+          cd src/apktool
+          python3 - <<'ENDPATCH'
+          import re
+          import os,sys
+          if os.path.exists('smali_classes2/speedlife/TabButton.smali'):
+              sys.exit(0)
+          pub=open('res/values/public.xml').read()
+          def rid(t,n): return re.search(r'type="%s" name="%s" id="(0x[0-9a-f]+)"'%(t,n),pub)[1]
+          def sub(path,old,new,count=1):
+              s=open(path).read(); assert s.count(old)>=1,(path,old); open(path,'w').write(s.replace(old,new,count))
+          # 1 native: stop adding the original bar to the screen
+          p='lib/armeabi-v7a/libsamp.so'; d=bytearray(open(p,'rb').read())
+          assert d[0x12a0a6:0x12a0aa].hex()=='01f0a6fe'; d[0x12a0a6:0x12a0aa]=bytes.fromhex('00bf00bf'); open(p,'wb').write(d)
+          # 2 layout: same order and look as the original
+          p='res/layout/activity_game_buttonpanel.xml'; s=open(p).read()
+          btn={m[1]:m[0] for m in re.finditer(r'<com\.google\.android\.material\.button\.MaterialButton [^>]*?android:id="@id/button_(\w+)"[^>]*/>',s)}
+          order=['extend','esc','alt','f','h','2','spc','y','n','tab','c','g']
+          assert sorted(btn)==sorted(order)
+          def style(k):
+              b=btn[k].replace('android:text="EXT"','android:text="&gt;&gt;"')
+              if k in('c','g'):
+                  return b.replace('@dimen/_30sdp','0.0dip').replace('android:layout_margin="@dimen/_1sdp"','android:layout_margin="0.0dip"')
+              return b.replace(' />',' android:textColor="#ffffffff" android:insetTop="0.0dip" android:insetBottom="0.0dip" app:backgroundTint="#e61e1e1e" app:cornerRadius="0.0dip" />')
+          a=s.index(btn['extend']); z=s.rindex('</LinearLayout>')
+          s=s[:a]+'\n        '.join(style(k) for k in order)+'\n    '+s[z:]
+          s=s.replace('layout_constraintGuide_percent="0.35"','layout_constraintGuide_percent="0.0"').replace('android:layout_margin="@dimen/_1sdp" app:layout_constraintStart','app:layout_constraintStart')
+          open(p,'w').write(s)
+          # 3 game panel: visible, expanded, saved position
+          p='smali/ro/alyn_sampmobile/game/ui/widgets/ButtonPanel.smali'
+          C='Lro/alyn_sampmobile/game/ui/widgets/ButtonPanel;'
+          old=f'    invoke-virtual {{v0, v4}}, {C}->show(Z)V\n\n    invoke-direct {{v0, v4}}, {C}->extend(Z)V\n'
+          new=f'    const/4 v4, 0x1\n\n    invoke-virtual {{v0, v4}}, {C}->show(Z)V\n\n    invoke-direct {{v0, v4}}, {C}->extend(Z)V\n\n    iget-object v2, v0, {C}->buttonpanel_layout:Landroidx/constraintlayout/widget/ConstraintLayout;\n\n    invoke-static {{v2}}, Lspeedlife/TabButton;->apply(Landroid/view/View;)V\n'
+          sub(p,old,new)
+          # 4 settings button
+          p='res/layout/fragment_settings_page.xml'
+          sub(p,'<!-- Reset (all tabs) -->','<speedlife.TabButton android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:minHeight="44dp" android:text="TAB" android:textStyle="bold" />\n\n                <!-- Reset (all tabs) -->')
+          # 5 editor class
+          T='Lspeedlife/TabButton;'; V='Landroid/view/View;'; SP='Landroid/content/SharedPreferences;'; ED='Landroid/content/SharedPreferences$Editor;'
+          def ctrl(i,label):
+              return f'''    new-instance v3, Landroid/widget/Button;
+              invoke-direct {{v3, v0}}, Landroid/widget/Button;-><init>(Landroid/content/Context;)V
+              const/4 v4, {i}
+              invoke-virtual {{v3, v4}}, {V}->setId(I)V
+              const-string v4, "{label}"
+              invoke-virtual {{v3, v4}}, Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V
+              invoke-virtual {{v3, p0}}, {V}->setOnClickListener(Landroid/view/View$OnClickListener;)V
+              invoke-virtual {{v2, v3}}, Landroid/view/ViewGroup;->addView({V})V
+          '''
+          smali=f'''.class public {T}
+          .super Landroid/widget/Button;
+          .implements Landroid/view/View$OnClickListener;
+          .implements Landroid/view/View$OnTouchListener;
 
-      - name: Download Ghidra
+          .field private dialog:Landroid/app/Dialog;
+          .field private bar:{V}
+          .field private dx:F
+          .field private dy:F
+
+          .method public constructor <init>(Landroid/content/Context;Landroid/util/AttributeSet;)V
+              .locals 0
+              invoke-direct {{p0, p1, p2}}, Landroid/widget/Button;-><init>(Landroid/content/Context;Landroid/util/AttributeSet;)V
+              invoke-virtual {{p0, p0}}, {V}->setOnClickListener(Landroid/view/View$OnClickListener;)V
+              return-void
+          .end method
+
+          .method private static prefs(Landroid/content/Context;){SP}
+              .locals 2
+              const-string v0, "speedlife_tab"
+              const/4 v1, 0x0
+              invoke-virtual {{p0, v0, v1}}, Landroid/content/Context;->getSharedPreferences(Ljava/lang/String;I){SP}
+              move-result-object v0
+              return-object v0
+          .end method
+
+          .method public static apply({V})V
+              .locals 7
+              invoke-virtual {{p0}}, {V}->getContext()Landroid/content/Context;
+              move-result-object v0
+              const v1, {rid('id','buttons_layout')}
+              invoke-virtual {{p0, v1}}, {V}->findViewById(I){V}
+              move-result-object v1
+              invoke-static {{v0}}, {T}->prefs(Landroid/content/Context;){SP}
+              move-result-object v2
+              invoke-virtual {{v0}}, Landroid/content/Context;->getResources()Landroid/content/res/Resources;
+              move-result-object v0
+              invoke-virtual {{v0}}, Landroid/content/res/Resources;->getDisplayMetrics()Landroid/util/DisplayMetrics;
+              move-result-object v0
+
+              const/4 v3, 0x0
+              invoke-virtual {{v1, v3}}, {V}->setPivotX(F)V
+              invoke-virtual {{v1, v3}}, {V}->setPivotY(F)V
+
+              const-string v4, "x"
+              invoke-interface {{v2, v4, v3}}, {SP}->getFloat(Ljava/lang/String;F)F
+              move-result v4
+              iget v5, v0, Landroid/util/DisplayMetrics;->widthPixels:I
+              int-to-float v5, v5
+              mul-float v4, v4, v5
+              invoke-virtual {{v1, v4}}, {V}->setTranslationX(F)V
+
+              const-string v4, "y"
+              const v6, 0x3eb33333    # 0.35f
+              invoke-interface {{v2, v4, v6}}, {SP}->getFloat(Ljava/lang/String;F)F
+              move-result v4
+              iget v5, v0, Landroid/util/DisplayMetrics;->heightPixels:I
+              int-to-float v5, v5
+              mul-float v4, v4, v5
+              invoke-virtual {{v1, v4}}, {V}->setTranslationY(F)V
+
+              const-string v4, "s"
+              const/high16 v6, 0x3f800000    # 1.0f
+              invoke-interface {{v2, v4, v6}}, {SP}->getFloat(Ljava/lang/String;F)F
+              move-result v4
+              invoke-virtual {{v1, v4}}, {V}->setScaleX(F)V
+              invoke-virtual {{v1, v4}}, {V}->setScaleY(F)V
+              return-void
+          .end method
+
+          .method private open()V
+              .locals 8
+              invoke-virtual {{p0}}, {V}->getContext()Landroid/content/Context;
+              move-result-object v0
+
+              new-instance v1, Landroid/app/Dialog;
+              const v2, 0x103000a
+              invoke-direct {{v1, v0, v2}}, Landroid/app/Dialog;-><init>(Landroid/content/Context;I)V
+              iput-object v1, p0, {T}->dialog:Landroid/app/Dialog;
+
+              new-instance v5, Landroid/widget/FrameLayout;
+              invoke-direct {{v5, v0}}, Landroid/widget/FrameLayout;-><init>(Landroid/content/Context;)V
+
+              invoke-static {{v0}}, Landroid/view/LayoutInflater;->from(Landroid/content/Context;)Landroid/view/LayoutInflater;
+              move-result-object v2
+              const v3, {rid('layout','activity_game_buttonpanel')}
+              const/4 v4, 0x0
+              invoke-virtual {{v2, v3, v4}}, Landroid/view/LayoutInflater;->inflate(ILandroid/view/ViewGroup;){V}
+              move-result-object v6
+              invoke-virtual {{v5, v6}}, Landroid/view/ViewGroup;->addView({V})V
+              invoke-static {{v6}}, {T}->apply({V})V
+
+              const v3, {rid('id','buttons_layout')}
+              invoke-virtual {{v6, v3}}, {V}->findViewById(I){V}
+              move-result-object v6
+              check-cast v6, Landroid/view/ViewGroup;
+              iput-object v6, p0, {T}->bar:{V}
+
+              invoke-virtual {{v6}}, Landroid/view/ViewGroup;->getChildCount()I
+              move-result v3
+              const/4 v4, 0x0
+              :loop
+              if-ge v4, v3, :done
+              invoke-virtual {{v6, v4}}, Landroid/view/ViewGroup;->getChildAt(I){V}
+              move-result-object v7
+              invoke-virtual {{v7, p0}}, {V}->setOnTouchListener(Landroid/view/View$OnTouchListener;)V
+              add-int/lit8 v4, v4, 0x1
+              goto :loop
+              :done
+
+              new-instance v2, Landroid/widget/LinearLayout;
+              invoke-direct {{v2, v0}}, Landroid/widget/LinearLayout;-><init>(Landroid/content/Context;)V
+          {ctrl('0x1','-')}{ctrl('0x2','+')}{ctrl('0x3','Reset')}{ctrl('0x4','Save')}
+              new-instance v3, Landroid/widget/FrameLayout$LayoutParams;
+              const/4 v4, -0x2
+              const/16 v6, 0x51
+              invoke-direct {{v3, v4, v4, v6}}, Landroid/widget/FrameLayout$LayoutParams;-><init>(III)V
+              invoke-virtual {{v5, v2, v3}}, Landroid/view/ViewGroup;->addView({V}Landroid/view/ViewGroup$LayoutParams;)V
+
+              invoke-virtual {{v1, v5}}, Landroid/app/Dialog;->setContentView({V})V
+              invoke-virtual {{v1}}, Landroid/app/Dialog;->show()V
+              return-void
+          .end method
+
+          .method public onClick({V})V
+              .locals 7
+              if-ne p1, p0, :controls
+              invoke-direct {{p0}}, {T}->open()V
+              return-void
+
+              :controls
+              invoke-virtual {{p1}}, {V}->getId()I
+              move-result v0
+              iget-object v1, p0, {T}->bar:{V}
+              invoke-virtual {{v1}}, {V}->getScaleX()F
+              move-result v2
+              const v3, 0x3dcccccd    # 0.1f
+              const/4 v4, 0x1
+              if-ne v0, v4, :not_minus
+              sub-float v2, v2, v3
+              const v3, 0x3f19999a    # 0.6f
+              invoke-static {{v2, v3}}, Ljava/lang/Math;->max(FF)F
+              move-result v2
+              goto :scale
+              :not_minus
+              const/4 v4, 0x2
+              if-ne v0, v4, :not_plus
+              add-float v2, v2, v3
+              const/high16 v3, 0x40200000    # 2.5f
+              invoke-static {{v2, v3}}, Ljava/lang/Math;->min(FF)F
+              move-result v2
+              goto :scale
+              :not_plus
+              const/4 v4, 0x3
+              if-ne v0, v4, :save
+              const/4 v2, 0x0
+              invoke-virtual {{v1, v2}}, {V}->setTranslationX(F)V
+              invoke-virtual {{p0}}, {V}->getResources()Landroid/content/res/Resources;
+              move-result-object v2
+              invoke-virtual {{v2}}, Landroid/content/res/Resources;->getDisplayMetrics()Landroid/util/DisplayMetrics;
+              move-result-object v2
+              iget v2, v2, Landroid/util/DisplayMetrics;->heightPixels:I
+              int-to-float v2, v2
+              const v3, 0x3eb33333    # 0.35f
+              mul-float v2, v2, v3
+              invoke-virtual {{v1, v2}}, {V}->setTranslationY(F)V
+              const/high16 v2, 0x3f800000    # 1.0f
+
+              :scale
+              invoke-virtual {{v1, v2}}, {V}->setScaleX(F)V
+              invoke-virtual {{v1, v2}}, {V}->setScaleY(F)V
+              return-void
+
+              :save
+              invoke-virtual {{p0}}, {V}->getContext()Landroid/content/Context;
+              move-result-object v0
+              invoke-static {{v0}}, {T}->prefs(Landroid/content/Context;){SP}
+              move-result-object v0
+              invoke-interface {{v0}}, {SP}->edit(){ED}
+              move-result-object v0
+              invoke-virtual {{p0}}, {V}->getResources()Landroid/content/res/Resources;
+              move-result-object v3
+              invoke-virtual {{v3}}, Landroid/content/res/Resources;->getDisplayMetrics()Landroid/util/DisplayMetrics;
+              move-result-object v3
+
+              invoke-virtual {{v1}}, {V}->getTranslationX()F
+              move-result v4
+              iget v5, v3, Landroid/util/DisplayMetrics;->widthPixels:I
+              int-to-float v5, v5
+              div-float v4, v4, v5
+              const-string v6, "x"
+              invoke-interface {{v0, v6, v4}}, {ED}->putFloat(Ljava/lang/String;F){ED}
+
+              invoke-virtual {{v1}}, {V}->getTranslationY()F
+              move-result v4
+              iget v5, v3, Landroid/util/DisplayMetrics;->heightPixels:I
+              int-to-float v5, v5
+              div-float v4, v4, v5
+              const-string v6, "y"
+              invoke-interface {{v0, v6, v4}}, {ED}->putFloat(Ljava/lang/String;F){ED}
+
+              const-string v6, "s"
+              invoke-interface {{v0, v6, v2}}, {ED}->putFloat(Ljava/lang/String;F){ED}
+              invoke-interface {{v0}}, {ED}->apply()V
+              iget-object v0, p0, {T}->dialog:Landroid/app/Dialog;
+              invoke-virtual {{v0}}, Landroid/app/Dialog;->dismiss()V
+              return-void
+          .end method
+
+          .method public onTouch({V}Landroid/view/MotionEvent;)Z
+              .locals 4
+              iget-object v0, p0, {T}->bar:{V}
+              invoke-virtual {{p2}}, Landroid/view/MotionEvent;->getActionMasked()I
+              move-result v1
+              if-nez v1, :move
+              invoke-virtual {{p2}}, Landroid/view/MotionEvent;->getRawX()F
+              move-result v2
+              invoke-virtual {{v0}}, {V}->getTranslationX()F
+              move-result v3
+              sub-float v2, v2, v3
+              iput v2, p0, {T}->dx:F
+              invoke-virtual {{p2}}, Landroid/view/MotionEvent;->getRawY()F
+              move-result v2
+              invoke-virtual {{v0}}, {V}->getTranslationY()F
+              move-result v3
+              sub-float v2, v2, v3
+              iput v2, p0, {T}->dy:F
+              goto :end
+
+              :move
+              const/4 v2, 0x2
+              if-ne v1, v2, :end
+              invoke-virtual {{p2}}, Landroid/view/MotionEvent;->getRawX()F
+              move-result v2
+              iget v3, p0, {T}->dx:F
+              sub-float v2, v2, v3
+              invoke-virtual {{v0, v2}}, {V}->setTranslationX(F)V
+              invoke-virtual {{p2}}, Landroid/view/MotionEvent;->getRawY()F
+              move-result v2
+              iget v3, p0, {T}->dy:F
+              sub-float v2, v2, v3
+              invoke-virtual {{v0, v2}}, {V}->setTranslationY(F)V
+
+              :end
+              const/4 v0, 0x1
+              return v0
+          .end method
+          '''
+          import os
+          os.makedirs('smali_classes2/speedlife',exist_ok=True)
+          open('smali_classes2/speedlife/TabButton.smali','w').write(smali)
+          ENDPATCH
+
+      - name: Download Apktool
         run: |
-          URL=$(curl -fsSL \
-            https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
-            | jq -r '.assets[] |
-              select(.name | endswith(".zip")) |
-              .browser_download_url' | head -n 1)
+          curl -L --fail --retry 3 -o apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
 
-          test -n "$URL"
-          curl -fL "$URL" -o ghidra.zip
-          unzip -q ghidra.zip -d ghidra
-          GHIDRA_DIR=$(find ghidra -maxdepth 1 -type d \
-            -name "ghidra_*" | head -n 1)
-          echo "GHIDRA_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
-
-      - name: Create Ghidra export script
+      - name: Get or create test key
         run: |
-          mkdir -p scripts
+          if ! gh release download "$TAG" -p test.jks; then
+            keytool -genkeypair -keystore test.jks -alias test \
+              -storepass android -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Test"
+            gh release upload "$TAG" test.jks
+          fi
 
-          cat > scripts/ExportDecompiled.java <<'JAVA'
-          // Ghidra headless export script
-          import ghidra.app.decompiler.*;
-          import ghidra.app.script.GhidraScript;
-          import ghidra.program.model.listing.*;
-          import ghidra.program.model.symbol.*;
-          import ghidra.program.model.data.*;
-          import java.io.*;
-
-          public class ExportDecompiled extends GhidraScript {
-
-              private BufferedWriter open(String path)
-                  throws Exception {
-                  return new BufferedWriter(
-                      new FileWriter(path));
-              }
-
-              @Override
-              public void run() throws Exception {
-
-                  String out = getScriptArgs().length > 0
-                      ? getScriptArgs()[0] : "output";
-
-                  new File(out).mkdirs();
-
-                  DecompInterface dc = new DecompInterface();
-                  dc.openProgram(currentProgram);
-
-                  int total = 0;
-                  int success = 0;
-
-                  try (BufferedWriter c =
-                      open(out + "/decompiled.cpp");
-                       BufferedWriter h =
-                      open(out + "/recovered_prototypes.h");
-                       BufferedWriter symbols =
-                      open(out + "/symbols.txt")) {
-
-                      c.write("// Decompiled pseudocode");
-                      c.newLine();
-                      h.write("// Recovered declarations");
-                      h.newLine();
-
-                      FunctionIterator functions =
-                          currentProgram.getFunctionManager()
-                          .getFunctions(true);
-
-                      while (functions.hasNext() &&
-                             !monitor.isCancelled()) {
-
-                          Function f = functions.next();
-                          total++;
-
-                          String name = f.getName();
-
-                          c.write("\n// Function: " + name);
-                          c.newLine();
-
-                          try {
-                              DecompileResults result =
-                                  dc.decompileFunction(
-                                      f, 120, monitor);
-
-                              if (result.decompileCompleted() &&
-                                  result.getDecompiledFunction()
-                                      != null) {
-
-                                  String code =
-                                      result.getDecompiledFunction()
-                                      .getC();
-
-                                  c.write(code);
-                                  c.newLine();
-                                  success++;
-
-                                  h.write(
-                                      "// " + f.getSignature()
-                                          .getPrototypeString());
-                                  h.newLine();
-                              } else {
-                                  c.write("// Decompilation failed");
-                                  c.newLine();
-                              }
-                          } catch (Exception e) {
-                              c.write("// Error: " + e.getMessage());
-                              c.newLine();
-                          }
-
-                          symbols.write(
-                              f.getEntryPoint() + " " +
-                              f.getSignature());
-                          symbols.newLine();
-                      }
-                  }
-
-                  dc.dispose();
-
-                  try (BufferedWriter asm =
-                      open(out + "/disassembly.asm")) {
-
-                      InstructionIterator instructions =
-                          currentProgram.getListing()
-                          .getInstructions(true);
-
-                      while (instructions.hasNext() &&
-                             !monitor.isCancelled()) {
-                          Instruction ins = instructions.next();
-                          asm.write(
-                              ins.getAddress() + "  " +
-                              ins.toString());
-                          asm.newLine();
-                      }
-                  }
-
-                  try (BufferedWriter data =
-                      open(out + "/defined_data.txt")) {
-
-                      DataIterator items =
-                          currentProgram.getListing()
-                          .getDefinedData(true);
-
-                      while (items.hasNext()) {
-                          Data d = items.next();
-                          data.write(
-                              d.getAddress() + " " +
-                              d.getDataType() + " " +
-                              String.valueOf(d.getValue()));
-                          data.newLine();
-                      }
-                  }
-
-                  println("Functions: " + total);
-                  println("Decompiled: " + success);
-                  println("Export completed: " + out);
-              }
-          }
-          JAVA
-
-      - name: Analyze and decompile ARM library
+      - name: Build, align and sign
         run: |
-          mkdir -p output/project
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          java -jar apktool.jar b src/apktool -o unsigned.apk
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks test.jks --ks-key-alias test \
+            --ks-pass pass:android --key-pass pass:android \
+            --out SpeedLife.apk aligned.apk
+          "$BT/apksigner" verify SpeedLife.apk
 
-          "$GHIDRA_DIR/support/analyzeHeadless" \
-            output/project SampAnalysis \
-            -import libsamp.so \
-            -scriptPath scripts \
-            -postScript ExportDecompiled.java \
-              "$GITHUB_WORKSPACE/output" \
-            -analysisTimeoutPerFile 3600 \
-            -deleteProject
-
-      - name: Extract ELF information
-        if: always()
-        run: |
-          mkdir -p output
-
-          file libsamp.so > output/file_info.txt
-
-          readelf -h -l -S -d libsamp.so \
-            > output/elf_information.txt 2>&1 || true
-
-          readelf -Ws libsamp.so \
-            > output/elf_symbols.txt 2>&1 || true
-
-          nm -D -C libsamp.so \
-            > output/dynamic_symbols.txt 2>&1 || true
-
-          strings -a -n 4 libsamp.so \
-            > output/strings.txt || true
-
-          objdump -d -C libsamp.so \
-            > output/objdump_disassembly.txt 2>&1 || true
-
-          sha256sum libsamp.so \
-            > output/sha256.txt
-
-      - name: Create recovery archive
-        if: always()
-        run: |
-          zip -qr libsamp_recovered.zip output
-
-      - name: Upload recovered source
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: libsamp-recovered-source
-          path: |
-            libsamp_recovered.zip
-            output/
-          if-no-files-found: warn
-          retention-days: 30
+      - name: Upload APK to release
+        run: gh release upload "$TAG" SpeedLife.apk --clobber
