@@ -1,115 +1,248 @@
 
-name: Build SpeedLife APK
+name: Decompile libsamp.so
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  decompile:
     runs-on: ubuntu-latest
-
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: DDF
-      ZIP: SpeedLife_chat_ui.zip
+    timeout-minutes: 360
 
     steps:
-      - name: Set up Java 17
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Java 25
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '25'
 
-      - name: Install Android Build Tools
+      - name: Install analysis tools
         run: |
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
-            -type f -name sdkmanager 2>/dev/null | head -n 1)"
+          sudo apt-get update
+          sudo apt-get install -y binutils file unzip jq
 
-          test -n "$SDKMANAGER"
-
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-      - name: Download source from Release
+      - name: Find libsamp.so
         run: |
-          gh release download "$TAG" \
-            --repo "$GH_REPO" \
-            --pattern "$ZIP" \
-            --dir source
+          mkdir -p output
+          find . -type f -name "libsamp.so" -print
+          test -f libsamp.so || {
+            echo "libsamp.so not found in repository root"
+            exit 1
+          }
 
-          unzip -q "source/$ZIP" -d src
-
-          test -f src/apktool/apktool.yml
-          test -f src/apktool/AndroidManifest.xml
-
-      - name: Download Apktool
+      - name: Download Ghidra
         run: |
-          curl -L --fail --retry 3 \
-            -o apktool.jar \
-            https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+          URL=$(curl -fsSL \
+            https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+            | jq -r '.assets[] |
+              select(.name | endswith(".zip")) |
+              .browser_download_url' | head -n 1)
 
-      - name: Get or create signing key
+          test -n "$URL"
+          curl -fL "$URL" -o ghidra.zip
+          unzip -q ghidra.zip -d ghidra
+          GHIDRA_DIR=$(find ghidra -maxdepth 1 -type d \
+            -name "ghidra_*" | head -n 1)
+          echo "GHIDRA_DIR=$GHIDRA_DIR" >> "$GITHUB_ENV"
+
+      - name: Create Ghidra export script
         run: |
-          if gh release download "$TAG" \
-            --repo "$GH_REPO" \
-            --pattern speedlife-test.jks \
-            --dir .; then
-            echo "Existing signing key found"
-          else
-            keytool -genkeypair \
-              -keystore speedlife-test.jks \
-              -alias speedlife \
-              -storepass android \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=SpeedLife"
+          mkdir -p scripts
 
-            gh release upload "$TAG" \
-              speedlife-test.jks \
-              --repo "$GH_REPO"
-          fi
+          cat > scripts/ExportDecompiled.java <<'JAVA'
+          // Ghidra headless export script
+          import ghidra.app.decompiler.*;
+          import ghidra.app.script.GhidraScript;
+          import ghidra.program.model.listing.*;
+          import ghidra.program.model.symbol.*;
+          import ghidra.program.model.data.*;
+          import java.io.*;
 
-      - name: Build APK
+          public class ExportDecompiled extends GhidraScript {
+
+              private BufferedWriter open(String path)
+                  throws Exception {
+                  return new BufferedWriter(
+                      new FileWriter(path));
+              }
+
+              @Override
+              public void run() throws Exception {
+
+                  String out = getScriptArgs().length > 0
+                      ? getScriptArgs()[0] : "output";
+
+                  new File(out).mkdirs();
+
+                  DecompInterface dc = new DecompInterface();
+                  dc.openProgram(currentProgram);
+
+                  int total = 0;
+                  int success = 0;
+
+                  try (BufferedWriter c =
+                      open(out + "/decompiled.cpp");
+                       BufferedWriter h =
+                      open(out + "/recovered_prototypes.h");
+                       BufferedWriter symbols =
+                      open(out + "/symbols.txt")) {
+
+                      c.write("// Decompiled pseudocode");
+                      c.newLine();
+                      h.write("// Recovered declarations");
+                      h.newLine();
+
+                      FunctionIterator functions =
+                          currentProgram.getFunctionManager()
+                          .getFunctions(true);
+
+                      while (functions.hasNext() &&
+                             !monitor.isCancelled()) {
+
+                          Function f = functions.next();
+                          total++;
+
+                          String name = f.getName();
+
+                          c.write("\n// Function: " + name);
+                          c.newLine();
+
+                          try {
+                              DecompileResults result =
+                                  dc.decompileFunction(
+                                      f, 120, monitor);
+
+                              if (result.decompileCompleted() &&
+                                  result.getDecompiledFunction()
+                                      != null) {
+
+                                  String code =
+                                      result.getDecompiledFunction()
+                                      .getC();
+
+                                  c.write(code);
+                                  c.newLine();
+                                  success++;
+
+                                  h.write(
+                                      "// " + f.getSignature()
+                                          .getPrototypeString());
+                                  h.newLine();
+                              } else {
+                                  c.write("// Decompilation failed");
+                                  c.newLine();
+                              }
+                          } catch (Exception e) {
+                              c.write("// Error: " + e.getMessage());
+                              c.newLine();
+                          }
+
+                          symbols.write(
+                              f.getEntryPoint() + " " +
+                              f.getSignature());
+                          symbols.newLine();
+                      }
+                  }
+
+                  dc.dispose();
+
+                  try (BufferedWriter asm =
+                      open(out + "/disassembly.asm")) {
+
+                      InstructionIterator instructions =
+                          currentProgram.getListing()
+                          .getInstructions(true);
+
+                      while (instructions.hasNext() &&
+                             !monitor.isCancelled()) {
+                          Instruction ins = instructions.next();
+                          asm.write(
+                              ins.getAddress() + "  " +
+                              ins.toString());
+                          asm.newLine();
+                      }
+                  }
+
+                  try (BufferedWriter data =
+                      open(out + "/defined_data.txt")) {
+
+                      DataIterator items =
+                          currentProgram.getListing()
+                          .getDefinedData(true);
+
+                      while (items.hasNext()) {
+                          Data d = items.next();
+                          data.write(
+                              d.getAddress() + " " +
+                              d.getDataType() + " " +
+                              String.valueOf(d.getValue()));
+                          data.newLine();
+                      }
+                  }
+
+                  println("Functions: " + total);
+                  println("Decompiled: " + success);
+                  println("Export completed: " + out);
+              }
+          }
+          JAVA
+
+      - name: Analyze and decompile ARM library
         run: |
-          java -jar apktool.jar b \
-            src/apktool \
-            -o SpeedLife-unsigned.apk
+          mkdir -p output/project
 
-          test -s SpeedLife-unsigned.apk
+          "$GHIDRA_DIR/support/analyzeHeadless" \
+            output/project SampAnalysis \
+            -import libsamp.so \
+            -scriptPath scripts \
+            -postScript ExportDecompiled.java \
+              "$GITHUB_WORKSPACE/output" \
+            -analysisTimeoutPerFile 3600 \
+            -deleteProject
 
-      - name: Align and sign APK
+      - name: Extract ELF information
+        if: always()
         run: |
-          BT="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p output
 
-          "$BT/zipalign" -p -f 4 \
-            SpeedLife-unsigned.apk \
-            SpeedLife-aligned.apk
+          file libsamp.so > output/file_info.txt
 
-          "$BT/apksigner" sign \
-            --ks speedlife-test.jks \
-            --ks-key-alias speedlife \
-            --ks-pass pass:android \
-            --key-pass pass:android \
-            --out SpeedLife.apk \
-            SpeedLife-aligned.apk
+          readelf -h -l -S -d libsamp.so \
+            > output/elf_information.txt 2>&1 || true
 
-          "$BT/apksigner" verify --verbose SpeedLife.apk
+          readelf -Ws libsamp.so \
+            > output/elf_symbols.txt 2>&1 || true
 
-          test -s SpeedLife.apk
+          nm -D -C libsamp.so \
+            > output/dynamic_symbols.txt 2>&1 || true
 
-      - name: Upload APK to Release
+          strings -a -n 4 libsamp.so \
+            > output/strings.txt || true
+
+          objdump -d -C libsamp.so \
+            > output/objdump_disassembly.txt 2>&1 || true
+
+          sha256sum libsamp.so \
+            > output/sha256.txt
+
+      - name: Create recovery archive
+        if: always()
         run: |
-          gh release upload "$TAG" \
-            SpeedLife.apk \
-            --repo "$GH_REPO" \
-            --clobber
+          zip -qr libsamp_recovered.zip output
+
+      - name: Upload recovered source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libsamp-recovered-source
+          path: |
+            libsamp_recovered.zip
+            output/
+          if-no-files-found: warn
+          retention-days: 30
