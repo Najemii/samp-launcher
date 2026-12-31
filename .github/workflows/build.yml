@@ -46,6 +46,8 @@ jobs:
       - name: Build
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
+          # mint.splunk.com is offline: remove that repository
+          sed -i '/mint\.splunk\.com/d' build.gradle
           chmod +x gradlew
           ./gradlew assembleRelease --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8"
 
