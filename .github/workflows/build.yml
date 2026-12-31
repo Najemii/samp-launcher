@@ -48,6 +48,8 @@ jobs:
         run: |
           # mint.splunk.com is offline: remove that repository
           sed -i '/mint\.splunk\.com/d' build.gradle
+          # PRDownloader 1.0.1 is no longer available: use 1.0.2
+          sed -i 's/PRDownloader:1\.0\.1/PRDownloader:1.0.2/' app/build.gradle
           chmod +x gradlew
           ./gradlew assembleRelease --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8"
 
