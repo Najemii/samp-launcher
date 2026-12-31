@@ -28,6 +28,9 @@ jobs:
           unzip -q "$ZIP" -d src
           test -f src/apktool/apktool.yml
 
+      - name: Fix TabButton
+        run: sed -i 's|const/4 v3, 0x8$|const/16 v3, 0x8|' src/apktool/smali_classes2/speedlife/TabButton.smali
+
       - name: Download Apktool
         run: |
           curl -L --fail --retry 3 -o apktool.jar \
