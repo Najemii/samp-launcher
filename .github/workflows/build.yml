@@ -50,8 +50,18 @@ jobs:
           sed -i '/mint\.splunk\.com/d' build.gradle
           # PRDownloader 1.0.1 is no longer available: use 1.0.2
           sed -i 's/PRDownloader:1\.0\.1/PRDownloader:1.0.2/' app/build.gradle
+          # Linux file names are case-sensitive: fix the #include paths
+          C=app/src/main/cpp/samp
+          sed -i 's#playerTabList\.h#playertablist.h#' $C/gui/gui.h
+          sed -i 's#RGBA\.h#rgba.h#' $C/game/rgba.cpp
+          sed -i 's#vendor/RakNet/#vendor/raknet/#' $C/voice_new/Network.h
           chmod +x gradlew
-          ./gradlew assembleRelease --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8"
+          set -o pipefail
+          ./gradlew assembleRelease -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Show errors
+        if: failure()
+        run: grep -nE -A3 'error:|undefined (symbol|reference)|What went wrong' "$RUNNER_TEMP/build.log" | head -n 60
 
       - name: Upload APK
         uses: actions/upload-artifact@v6
