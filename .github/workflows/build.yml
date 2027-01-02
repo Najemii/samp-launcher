@@ -36,25 +36,33 @@ jobs:
           curl -L --fail --retry 3 -o apktool.jar \
             https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
 
-      - name: Get or create test key
+      - name: Get or create signing key
+        env:
+          KEY_PASS: ${{ secrets.KEY_PASS }}
         run: |
-          if ! gh release download "$TAG" -p test.jks; then
-            keytool -genkeypair -keystore test.jks -alias test \
-              -storepass android -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Test"
-            gh release upload "$TAG" test.jks
+          if [ ${#KEY_PASS} -lt 12 ]; then
+            echo "::error::Add a repository secret named KEY_PASS with at least 12 characters"
+            exit 1
+          fi
+          if ! gh release download "$TAG" -p speedlife.jks; then
+            keytool -genkeypair -keystore speedlife.jks -alias speedlife \
+              -storepass:env KEY_PASS -keypass:env KEY_PASS \
+              -keyalg RSA -keysize 4096 -validity 10000 \
+              -dname "CN=SpeedLife, O=SpeedLife Roleplay"
+            gh release upload "$TAG" speedlife.jks
           fi
 
       - name: Build, align and sign
+        env:
+          KEY_PASS: ${{ secrets.KEY_PASS }}
         run: |
           BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
           java -jar apktool.jar b src/apktool -o unsigned.apk
           "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
-          "$BT/apksigner" sign --ks test.jks --ks-key-alias test \
-            --ks-pass pass:android --key-pass pass:android \
+          "$BT/apksigner" sign --ks speedlife.jks --ks-key-alias speedlife \
+            --ks-pass env:KEY_PASS --key-pass env:KEY_PASS \
             --out SpeedLife.apk aligned.apk
-          "$BT/apksigner" verify SpeedLife.apk
+          "$BT/apksigner" verify --print-certs SpeedLife.apk
 
       - name: Upload APK to release
         run: gh release upload "$TAG" SpeedLife.apk --clobber
