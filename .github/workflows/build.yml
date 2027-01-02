@@ -1,132 +1,60 @@
-
-name: Advanced APK Source Extraction
+name: Build SpeedLife APK
 
 on:
-  release:
-    types: [published]
-
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  extract:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: DDF
+      ZIP: SpeedLife_lancher_source.zip
 
     steps:
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            apktool unzip zip jq curl binutils file \
-            openjdk-21-jdk
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
-      - name: Download APK
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Download source from release
         run: |
-          mkdir -p apk output
+          gh release download "$TAG" -p "$ZIP"
+          unzip -q "$ZIP" -d src
+          test -f src/apktool/apktool.yml
 
-          if [ "${{ github.event_name }}" = "release" ]; then
-            TAG="${{ github.event.release.tag_name }}"
-          else
-            TAG="DDF"
+      - name: Fix TabButton
+        run: sed -i 's|const/4 v3, 0x8$|const/16 v3, 0x8|' src/apktool/smali_classes2/speedlife/TabButton.smali
+
+      - name: Download Apktool
+        run: |
+          curl -L --fail --retry 3 -o apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+
+      - name: Get or create test key
+        run: |
+          if ! gh release download "$TAG" -p test.jks; then
+            keytool -genkeypair -keystore test.jks -alias test \
+              -storepass android -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Test"
+            gh release upload "$TAG" test.jks
           fi
 
-          echo "TAG=$TAG" >> "$GITHUB_ENV"
-
-          gh release download "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "*.apk" \
-            --dir apk
-
-          test -n "$(find apk -name '*.apk' -print -quit)"
-
-      - name: Install JADX
+      - name: Build, align and sign
         run: |
-          URL=$(curl -fsSL \
-            https://api.github.com/repos/skylot/jadx/releases/latest \
-            | jq -r '.assets[] |
-            select(.name | test("^jadx-[0-9].*\\.zip$")) |
-            .browser_download_url' | head -n 1)
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          java -jar apktool.jar b src/apktool -o unsigned.apk
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks test.jks --ks-key-alias test \
+            --ks-pass pass:android --key-pass pass:android \
+            --out SpeedLife.apk aligned.apk
+          "$BT/apksigner" verify SpeedLife.apk
 
-          test -n "$URL"
-
-          curl -fL "$URL" -o jadx.zip
-          mkdir jadx
-          unzip -q jadx.zip -d jadx
-          chmod +x jadx/bin/jadx
-
-      - name: Extract Java and Android Resources
-        run: |
-          APK=$(find apk -name '*.apk' -print -quit)
-
-          apktool d -f "$APK" -o output/resources
-
-          jadx/bin/jadx \
-            --show-bad-code \
-            -d output/java "$APK"
-
-      - name: Extract Native SO Libraries
-        run: |
-          APK=$(find apk -name '*.apk' -print -quit)
-
-          mkdir -p output/native/original
-          mkdir -p output/native/reports
-
-          unzip -oq "$APK" 'lib/*' \
-            -d output/native/original
-
-          find output/native/original \
-            -type f -name '*.so' -print0 |
-          while IFS= read -r -d '' LIB; do
-
-            NAME=$(basename "$LIB")
-            DIR="output/native/reports/$NAME"
-
-            mkdir -p "$DIR"
-
-            file "$LIB" \
-              > "$DIR/file-info.txt"
-
-            readelf -h -l -S -d -s "$LIB" \
-              > "$DIR/elf-info.txt" 2>&1 || true
-
-            nm -D -C "$LIB" \
-              > "$DIR/symbols.txt" 2>&1 || true
-
-            strings -a "$LIB" \
-              > "$DIR/strings.txt" 2>&1 || true
-
-          done
-
-      - name: Generate Library Inventory
-        run: |
-          find output/native/original \
-            -type f -name '*.so' \
-            | sort \
-            > output/native/libraries.txt
-
-      - name: Package Extracted Files
-        run: |
-          cd output
-          zip -qr ../source-extracted.zip .
-
-      - name: Upload to GitHub Release
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$TAG" \
-            source-extracted.zip \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
-
-      - name: Save Extraction Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Extracted-Source-DDF
-          path: source-extracted.zip
-          retention-days: 30
+      - name: Upload APK to release
+        run: gh release upload "$TAG" SpeedLife.apk --clobber
